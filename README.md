@@ -17,6 +17,7 @@ This is still under development and has not yet been tested on real hardware yet
 
 * **Live view:** the current level with "Fast" (125 ms) time weighting; the bar runs from 30 to
   120 dB (green < 70, yellow < 85, red ≥ 85); the white tick and MAX show the session maximum.
+  The status pill shows **CLIP** briefly if raw microphone samples hit full scale.
 * **Session view:** the session **average** (Leq, the energy average, which is what noise
   exposure limits are based on), **MIN** and **MAX** of the Fast level, the **time** measured,
   and the current level (NOW).
@@ -28,7 +29,7 @@ doesn't count. Changing the weighting starts a new session.
 
 | Item          | What it does                                                          |
 | ------------- | --------------------------------------------------------------------- |
-| Weighting     | **A** (dBA, default): matches human hearing; what most meters and hearing-safety guidance use. **Z**: flat, unweighted. |
+| Weighting     | **A** (dBA, default): matches human hearing; what most meters and hearing-safety guidance use. **Z** (dBZ): flat, unweighted. |
 | Refresh       | How often the reading on screen updates: every 0.1, **0.2** (default), 0.5, 1 or 2 s. Select cycles through them. Slower saves battery; measuring still runs on every 20 ms frame, so MAX and the average miss nothing. The Calibrate screen always updates every 0.2 s. |
 | Calibrate     | Opens the Calibrate screen (below).                                   |
 | Reset session | Clears average, min, max and time.                                    |
@@ -56,14 +57,14 @@ readings are `dBFS + 120` (a typical MEMS mic gives −26 dBFS at 94 dB SPL).
 * **A-weighting** (`src/c/aweight.c`) is three fixed-point biquads (apps are built soft-float),
   within 0.1 dB of the IEC 61672 curve from 10 Hz to 7 kHz. The low-frequency poles come from a
   bilinear transform; the 12.2 kHz poles lie above Nyquist, so the high-frequency roll-off is a
-  fitted biquad. **Z** just removes DC.
+  fitted biquad. **Z** uses a 1.5 Hz fixed-point DC-blocking filter (flat within 0.1 dB from
+  10 Hz to Nyquist).
 * Each frame's mean square feeds the Fast average; the session sums frame energy for Leq.
 
 ## Requirements
 
-* **Watch:** the Microphone API exists only on **emery** (Pebble Time 2), **flint** (Pebble 2 Duo)
-  and **gabbro** (Pebble Round 2), on firmware 4.44.3+. The app installs on the older platforms but
-  just says the watch has no microphone access.
+* **Watch:** targets **emery** (Pebble Time 2), **flint** (Pebble 2 Duo) and **gabbro**
+  (Pebble Round 2) on firmware 4.44.3+, the platforms that support the Microphone API.
 * **SDK:** 4.44 or newer (`pebble sdk install latest`).
 * **Permission:** the app declares `WatchMicrophone`. In the Pebble phone app, turn on
   *Settings → Plugins → Plugins / permissions preview* and allow the microphone for dB Meter.

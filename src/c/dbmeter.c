@@ -16,8 +16,9 @@
 
 #define FRAMES_PER_SEC 50
 #define FAST_ALPHA 0.148f           // 1 - exp(-20 ms / 125 ms)
-#define WARMUP_FRAMES 5             // filter transient after (re)start: Fast level just follows
-#define SETTLE_FRAMES 15            // session stats start after this
+#define WARMUP_FRAMES 12            // mic/filter transient after (re)start (240 ms): discard
+#define SETTLE_FRAMES 20            // session stats start after this (400 ms)
+#define CLIP_HOLD_FRAMES FRAMES_PER_SEC  // keep CLIP visible for 1 s after a full-scale peak
 #define DB_FLOOR_DBFS -100.0f
 
 #define BASE_OFFSET_DB 120          // dB SPL at 0 dBFS (typical MEMS mic: -26 dBFS @ 94 dB SPL)
@@ -87,11 +88,26 @@ static int s_cal_offset;            // user calibration, dB
 static bool s_calibrated;
 static int s_refresh = REFRESH_DEFAULT;  // index into s_refresh_options
 
+// 1st-order DC-blocking filter (fc = 1.5 Hz at 16 kHz) for Z-weighting.
+// Flat within 0.1 dB from 10 Hz to Nyquist, avoiding the low-frequency roll-off of a 20 ms mean.
+typedef struct {
+  int32_t x1;
+  int32_t y1;
+  bool primed;
+} DcBlocker;
+
 static AWeightFilter s_filter;
+static DcBlocker s_dc_blocker;
 static float s_fast_power;          // mean-square, normalised to full-scale sine = 1.0
 static bool s_have_power;
 static float s_fast_dbfs;
 static int s_frames;                // since the mic (re)started
+static int s_clip_frames;           // remaining hold frames for the CLIP indicator
+
+static bool s_cal_was_paused;
+static bool s_cal_had_reading;
+static bool s_cal_dirty;
+static bool s_exiting;
 
 // Session, kept in dBFS so a calibration change applies to it too.
 static double s_sess_energy;
@@ -129,7 +145,36 @@ static int prv_round(float v) {
 }
 
 static const char *prv_unit(void) {
-  return s_weighting == WeightingA ? "dBA" : "dB";
+  return s_weighting == WeightingA ? "dBA" : "dBZ";
+}
+
+static void prv_reset_filters(void) {
+  aweight_reset(&s_filter);
+  s_dc_blocker = (DcBlocker) { 0 };
+  s_clip_frames = 0;
+}
+
+static uint64_t prv_dcblock_sum_squares(DcBlocker *dc, const int16_t *samples, size_t count) {
+  // Bilinear pole for fc = 1.5 Hz at fs = 16 kHz, Q30; output scaled by AWEIGHT_OUT_SCALE (2^6).
+  static const int32_t p = 1073109524;
+  const int64_t round = 1LL << 29;
+  int32_t x1 = dc->primed ? dc->x1 : samples[0] * (1 << 12);
+  int32_t y1 = dc->y1;
+  uint64_t sum_sq = 0;
+
+  for (size_t n = 0; n < count; n++) {
+    const int32_t x = samples[n] * (1 << 12);
+    const int32_t y = (x - x1) + (int32_t)((round + (int64_t)p * y1) >> 30);
+    x1 = x;
+    y1 = y;
+    const int32_t out = y >> 6;
+    sum_sq += (uint64_t)((int64_t)out * out);
+  }
+
+  dc->x1 = x1;
+  dc->y1 = y1;
+  dc->primed = true;
+  return sum_sq;
 }
 
 static void prv_redraw(void) {
@@ -151,32 +196,35 @@ static void prv_reset_session(void) {
 
 __attribute__((unused))
 static void prv_mic_data(const int16_t *samples, size_t count, void *context) {
-  if (count == 0) {
+  if (count == 0 || !mic_capture_is_active() ||
+      s_state == MeterStatePaused || s_state == MeterStateError) {
     return;
   }
 
-  // Normalise so a full-scale sine reads 0 dBFS: mean square / (32768^2 / 2).
-  float power;
-  if (s_weighting == WeightingA) {
-    const uint64_t sum_sq = aweight_sum_squares(&s_filter, samples, count);
-    power = (float)sum_sq / (float)count /
-            (536870912.0f * (float)(AWEIGHT_OUT_SCALE * AWEIGHT_OUT_SCALE));
-  } else {
-    int32_t sum = 0;
-    for (size_t i = 0; i < count; i++) {
-      sum += samples[i];
+  bool clipped = false;
+  for (size_t i = 0; i < count; i++) {
+    if (samples[i] == INT16_MAX || samples[i] == INT16_MIN) {
+      clipped = true;
+      break;
     }
-    const int32_t mean = sum / (int32_t)count;
-    uint64_t sum_sq = 0;
-    for (size_t i = 0; i < count; i++) {
-      const int32_t d = samples[i] - mean;
-      sum_sq += (uint64_t)((int64_t)d * d);
-    }
-    power = (float)sum_sq / (float)count / 536870912.0f;
   }
 
+  // Normalise so a full-scale sine reads 0 dBFS: mean square / (32768^2 / 2).
+  // Both filters return output scaled by AWEIGHT_OUT_SCALE.
+  const uint64_t sum_sq = (s_weighting == WeightingA)
+      ? aweight_sum_squares(&s_filter, samples, count)
+      : prv_dcblock_sum_squares(&s_dc_blocker, samples, count);
+  const float power = (float)sum_sq / (float)count /
+                      (536870912.0f * (float)(AWEIGHT_OUT_SCALE * AWEIGHT_OUT_SCALE));
+
   s_frames++;
-  if (!s_have_power || s_frames <= WARMUP_FRAMES) {
+  if (s_frames <= WARMUP_FRAMES) {
+    // Let the microphone bias ramp and filter state settle before displaying or averaging.
+    return;
+  }
+
+  const bool first_reading = !s_have_power;
+  if (first_reading) {
     s_fast_power = power;
     s_have_power = true;
   } else {
@@ -184,7 +232,21 @@ static void prv_mic_data(const int16_t *samples, size_t count, void *context) {
   }
   s_fast_dbfs = prv_power_to_dbfs(s_fast_power);
 
-  if (s_frames > SETTLE_FRAMES) {
+  bool clip_changed = false;
+  if (clipped) {
+    if (s_clip_frames == 0) {
+      clip_changed = true;
+    }
+    s_clip_frames = CLIP_HOLD_FRAMES;
+  } else if (s_clip_frames > 0) {
+    s_clip_frames--;
+    if (s_clip_frames == 0) {
+      clip_changed = true;
+    }
+  }
+
+  // Don't accumulate calibration reference tones into the ongoing session.
+  if (s_frames > SETTLE_FRAMES && !s_cal_window) {
     if (s_sess_frames == 0) {
       s_min_dbfs = s_max_dbfs = s_fast_dbfs;
     } else {
@@ -195,13 +257,18 @@ static void prv_mic_data(const int16_t *samples, size_t count, void *context) {
     s_sess_frames++;
   }
 
+  bool need_redraw = first_reading || clip_changed;
   if (s_state != MeterStateLive) {
     s_state = MeterStateLive;
-    prv_redraw();
+    need_redraw = true;
   }
+  if (s_cal_window && s_have_power) {
+    s_cal_had_reading = true;
+  }
+
   // Calibrating means matching a reference meter by eye, so that screen keeps the default rate.
   const int refresh = s_cal_canvas ? REFRESH_DEFAULT : s_refresh;
-  if (s_frames % s_refresh_options[refresh].frames == 0) {
+  if (need_redraw || (s_frames - WARMUP_FRAMES) % s_refresh_options[refresh].frames == 0) {
     prv_redraw();
   }
 }
@@ -226,7 +293,7 @@ static void prv_mic_start(void) {
   }
   s_have_power = false;
   s_frames = 0;
-  aweight_reset(&s_filter);
+  prv_reset_filters();
 
   const MicCaptureStartResult result = mic_capture_start((MicCaptureHandlers) {
     .data = prv_mic_data,
@@ -275,7 +342,7 @@ static void prv_set_weighting(Weighting weighting) {
   s_weighting = weighting;
   persist_write_int(PERSIST_WEIGHTING, s_weighting);
   // A session mixing weightings would mean nothing; start the level and the session afresh.
-  aweight_reset(&s_filter);
+  prv_reset_filters();
   s_have_power = false;
   s_frames = 0;
   prv_reset_session();
@@ -379,13 +446,18 @@ static void prv_format_duration(char *buf, size_t size, uint32_t secs) {
 // ---------------------------------------------------------------------------------- main window
 
 // The status pill shared by both views; `normal` is shown when nothing more pressing applies.
-static void prv_status(const char *normal, const char **text, GColor *color) {
+static void prv_status(const char *normal, const char **text, GColor *color, bool *alert) {
+  *alert = false;
   if (s_state == MeterStatePaused) {
     *text = "PAUSED";
     *color = PBL_IF_COLOR_ELSE(GColorChromeYellow, GColorWhite);
-  } else if (s_state == MeterStateStarting || s_state == MeterStateInterrupted) {
+  } else if (s_state == MeterStateStarting || s_state == MeterStateInterrupted || !s_have_power) {
     *text = "STARTING";
     *color = PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite);
+  } else if (s_clip_frames > 0) {
+    *text = "CLIP";
+    *color = PBL_IF_COLOR_ELSE(GColorWhite, GColorBlack);
+    *alert = true;
   } else if (!s_calibrated) {
     *text = "UNCALIBRATED";
     *color = PBL_IF_COLOR_ELSE(GColorChromeYellow, GColorWhite);
@@ -410,7 +482,8 @@ static void prv_draw_header(GContext *ctx, GRect bounds, int y, const Fonts *f,
                             const char *normal) {
   const char *status;
   GColor status_color;
-  prv_status(normal, &status, &status_color);
+  bool alert;
+  prv_status(normal, &status, &status_color, &alert);
 
   GFont font = fonts_get_system_font(f->big ? FONT_KEY_GOTHIC_18_BOLD
                                             : FONT_KEY_GOTHIC_14_BOLD);
@@ -422,14 +495,60 @@ static void prv_draw_header(GContext *ctx, GRect bounds, int y, const Fonts *f,
   if (w > max_w) w = max_w;
   const GRect pill = GRect((bounds.size.w - w) / 2, y + HEADER_TOP, w, h);
 
-  graphics_context_set_fill_color(ctx, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
+  graphics_context_set_fill_color(
+      ctx, alert ? PBL_IF_COLOR_ELSE(GColorRed, GColorWhite)
+                 : PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
   graphics_fill_rect(ctx, pill, h / 2, GCornersAll);
 #if !defined(PBL_COLOR)
-  graphics_context_set_stroke_color(ctx, GColorWhite);
-  graphics_draw_round_rect(ctx, pill, h / 2);
+  if (!alert) {
+    graphics_context_set_stroke_color(ctx, GColorWhite);
+    graphics_draw_round_rect(ctx, pill, h / 2);
+  }
 #endif
   prv_draw_text(ctx, status, font, GRect(pill.origin.x, pill.origin.y - 2, pill.size.w, h + 3),
                 GTextAlignmentCenter, status_color);
+}
+
+// Subtle right-edge navigation cues: Up = Settings (3-bar icon), Down = Live/Session (2 dots).
+static void prv_draw_nav_hints(GContext *ctx, GRect bounds, GRect area, const Fonts *f) {
+  const GColor dim = PBL_IF_COLOR_ELSE(GColorDarkGray, GColorWhite);
+  const GColor lit = PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite);
+
+  const int menu_w = f->big ? 7 : 5;
+  const int cx = bounds.size.w - PBL_IF_ROUND_ELSE(28, f->big ? 6 : 4);
+  const int up_y = PBL_IF_ROUND_ELSE(bounds.size.h * 30 / 100, area.origin.y + (f->big ? 22 : 16));
+  const int down_y = PBL_IF_ROUND_ELSE(bounds.size.h * 70 / 100,
+                                       area.origin.y + area.size.h - (f->big ? 22 : 15));
+
+  // Settings menu icon (three horizontal bars) near the Up button.
+  graphics_context_set_fill_color(ctx, dim);
+  const int menu_x = cx - menu_w / 2;
+  const int step = f->big ? 3 : 2;
+  for (int i = -1; i <= 1; i++) {
+    graphics_fill_rect(ctx, GRect(menu_x, up_y + i * step, menu_w, 1), 0, GCornerNone);
+  }
+
+  // Two stacked page dots near the Down button (top = Live, bottom = Session).
+  const int r = f->big ? 2 : 1;
+  const int dot_gap = f->big ? 4 : 3;
+  const int live_y = down_y - dot_gap;
+  const int sess_y = down_y + dot_gap;
+  for (int i = 0; i < 2; i++) {
+    const int dy = (i == 0) ? live_y : sess_y;
+    const bool active = (i == 0) ? (s_view == ViewLive) : (s_view == ViewSession);
+    if (active) {
+      graphics_context_set_fill_color(ctx, lit);
+      graphics_fill_circle(ctx, GPoint(cx, dy), r);
+    } else {
+#if defined(PBL_COLOR)
+      graphics_context_set_fill_color(ctx, dim);
+      graphics_fill_circle(ctx, GPoint(cx, dy), r);
+#else
+      graphics_context_set_stroke_color(ctx, GColorWhite);
+      graphics_draw_circle(ctx, GPoint(cx, dy), r);
+#endif
+    }
+  }
 }
 
 static const char *prv_level_description(float db) {
@@ -475,7 +594,8 @@ static void prv_draw_segment_meter(GContext *ctx, GRect bar, bool active, bool h
 
   if (have_max) {
     float max_frac = (max_db - METER_MIN_DB) / (float)(METER_MAX_DB - METER_MIN_DB);
-    if (max_frac >= 0 && max_frac <= 1) {
+    if (max_frac >= 0) {
+      if (max_frac > 1) max_frac = 1;
       const int x = bar.origin.x + (int)(max_frac * (bar.size.w - 1));
       graphics_context_set_stroke_color(ctx, GColorWhite);
       graphics_draw_line(ctx, GPoint(x, bar.origin.y - 3), GPoint(x, bar.origin.y + bar.size.h + 2));
@@ -528,13 +648,15 @@ static void prv_draw_live(Layer *layer, GContext *ctx, GRect bounds, GRect area,
   y += f->number_h + gap;
 
   // The loudness words describe hearing, so they only apply to A-weighted levels.
+  // Round once so the displayed integer, word, and color always agree at thresholds.
+  const float display_db = (float)prv_round(level_db);
   const bool describe = s_have_power && s_weighting == WeightingA;
   const char *description = !s_have_power ? "MEASURING"
-                          : describe      ? prv_level_description(level_db)
+                          : describe      ? prv_level_description(display_db)
                                           : "UNWEIGHTED";
   prv_draw_text(ctx, description, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
                 GRect(0, y - 3, bounds.size.w, desc_h + 4), GTextAlignmentCenter,
-                describe && live ? prv_level_color(level_db)
+                describe && live ? prv_level_color(display_db)
                                  : PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
   y += desc_h + gap;
 
@@ -583,7 +705,7 @@ static void prv_draw_session(Layer *layer, GContext *ctx, GRect bounds, GRect ar
                              bool has_accessory, GRect accessory) {
   (void)layer;
   const bool have = s_sess_frames > 0;
-  const bool show_now = (s_state == MeterStateLive);
+  const bool show_now = (s_state == MeterStateLive) && s_have_power;
   // Sized to fit the area left by the Listening indicator: 138 px on flint, 190 px on emery.
   const int header_h = prv_header_h(f);
   const int label_h = f->big ? 18 : 14;
@@ -627,11 +749,11 @@ static void prv_draw_session(Layer *layer, GContext *ctx, GRect bounds, GRect ar
   // Time measured; the current level goes beside the Listening indicator, or on this row.
   char duration[12];
   char now[16];
-  char time_text[32];
+  char time_text[40];
   prv_format_duration(duration, sizeof(duration), s_sess_frames / FRAMES_PER_SEC);
   snprintf(now, sizeof(now), "NOW %d", prv_round(prv_calibrated(s_fast_dbfs)));
   if (show_now && !has_accessory) {
-    snprintf(time_text, sizeof(time_text), "TIME %s   %s", duration, now);
+    snprintf(time_text, sizeof(time_text), "TIME %s  %s", duration, now);
   } else {
     snprintf(time_text, sizeof(time_text), "TIME  %s", duration);
   }
@@ -666,6 +788,7 @@ static void prv_main_update(Layer *layer, GContext *ctx) {
   } else {
     prv_draw_live(layer, ctx, bounds, area, &f, has_accessory, accessory);
   }
+  prv_draw_nav_hints(ctx, bounds, area, &f);
 }
 
 // --------------------------------------------------------------------------- calibrate window
@@ -750,24 +873,34 @@ static void prv_cal_update(Layer *layer, GContext *ctx) {
 static void prv_cal_set_offset(int offset) {
   if (offset < -CAL_LIMIT_DB) offset = -CAL_LIMIT_DB;
   if (offset > CAL_LIMIT_DB) offset = CAL_LIMIT_DB;
+  if (offset == s_cal_offset) {
+    return;
+  }
   s_cal_offset = offset;
-  persist_write_int(PERSIST_CAL_OFFSET, s_cal_offset);
+  s_cal_dirty = true;
   prv_redraw();
 }
 
 static void prv_cal_up(ClickRecognizerRef recognizer, void *context) {
+  if (s_state == MeterStateError) return;
   prv_cal_set_offset(s_cal_offset + 1);
 }
 
 static void prv_cal_down(ClickRecognizerRef recognizer, void *context) {
+  if (s_state == MeterStateError) return;
   prv_cal_set_offset(s_cal_offset - 1);
 }
 
 static void prv_cal_done(ClickRecognizerRef recognizer, void *context) {
+  if (s_state == MeterStateError) {
+    prv_mic_start();
+    return;
+  }
   window_stack_pop(true);
 }
 
 static void prv_cal_zero(ClickRecognizerRef recognizer, void *context) {
+  if (s_state == MeterStateError) return;
   prv_cal_set_offset(0);
   vibes_short_pulse();
 }
@@ -781,6 +914,8 @@ static void prv_cal_click_config(void *context) {
 
 static void prv_cal_load(Window *window) {
   Layer *root = window_get_root_layer(window);
+  s_cal_dirty = false;
+  s_cal_had_reading = (s_state == MeterStateLive) && s_have_power;
   s_cal_canvas = layer_create(layer_get_bounds(root));
   layer_set_update_proc(s_cal_canvas, prv_cal_update);
   layer_add_child(root, s_cal_canvas);
@@ -789,21 +924,34 @@ static void prv_cal_load(Window *window) {
 static void prv_cal_unload(Window *window) {
   layer_destroy(s_cal_canvas);
   s_cal_canvas = NULL;
-  // Having been here counts as calibrated, even if the offset stayed at 0.
-  s_calibrated = true;
-  persist_write_bool(PERSIST_CALIBRATED, true);
+  if (s_cal_dirty) {
+    persist_write_int(PERSIST_CAL_OFFSET, s_cal_offset);
+    s_cal_dirty = false;
+  }
+  // Having seen a live reading here counts as calibrated, even if the offset stayed at 0.
+  if (!s_exiting && s_cal_had_reading && s_state != MeterStateError) {
+    s_calibrated = true;
+    persist_write_bool(PERSIST_CALIBRATED, true);
+  }
+  if (!s_exiting && s_cal_was_paused && s_state != MeterStateError) {
+    mic_capture_stop();
+    s_state = MeterStatePaused;
+  }
+  s_cal_was_paused = false;
   window_destroy(s_cal_window);
   s_cal_window = NULL;
   if (s_menu_layer) {
     menu_layer_reload_data(s_menu_layer);
   }
+  prv_redraw();
 }
 
 static void prv_open_calibration(void) {
   if (s_cal_window) {
     return;
   }
-  if (s_state == MeterStatePaused) {
+  s_cal_was_paused = (s_state == MeterStatePaused);
+  if (s_state == MeterStatePaused || s_state == MeterStateInterrupted) {
     prv_mic_start();  // calibrating needs a live reading
   }
   s_cal_window = window_create();
@@ -943,6 +1091,9 @@ static void prv_main_select(ClickRecognizerRef recognizer, void *context) {
 }
 
 static void prv_main_reset(ClickRecognizerRef recognizer, void *context) {
+  if (s_state == MeterStateError) {
+    return;
+  }
   prv_reset_session();
   vibes_short_pulse();
 }
@@ -1016,13 +1167,17 @@ static void prv_init(void) {
   });
   window_stack_push(s_main_window, true);
 
-  app_focus_service_subscribe(prv_focus_changed);
+  app_focus_service_subscribe_handlers((AppFocusHandlers) {
+    .did_focus = prv_focus_changed,
+  });
   prv_mic_start();
 }
 
 static void prv_deinit(void) {
+  s_exiting = true;
   mic_capture_stop();
   app_focus_service_unsubscribe();
+  window_stack_pop_all(false);
   window_destroy(s_main_window);
 }
 
